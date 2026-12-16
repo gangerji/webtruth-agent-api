@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+node_modules/
+.wrangler/
+*.key
+*.pem
+*.p12
+id_rsa*
+id_ed25519*
+__pycache__/
+*.pyc
+.DS_Store
