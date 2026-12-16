@@ -1,10 +1,10 @@
 // WebTruth Agent API — Cloudflare Worker (single file, no dependencies)
 // Domain intel, agent-readiness (GEO) audit, and citation verification for AI agents.
 // Deploy: Cloudflare dashboard → Workers & Pages → Create → paste this file → Deploy.
-// Env vars (Settings → Variables): PAY_TO_ADDRESS (Base wallet for USDC),
-//   X402_SANDBOX="true" (sandbox-ok / test-paid header passes),
-//   FACILITATOR_URL (x402 facilitator base URL for /verify + /settle),
-//   PUBLIC_BASE_URL (optional, for discovery documents).
+// Env vars (Settings → Variables): PAY_TO_ADDRESS (Base wallet for USDC, required),
+//   FACILITATOR_URL (required in production), X402_NETWORK (default base-mainnet),
+//   PUBLIC_BASE_URL (absolute HTTPS base for discovery docs),
+//   X402_SANDBOX="true" (dev only; default false = real payments, fail-closed).
 
 const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const PRICES = {
@@ -410,12 +410,16 @@ const TOOLS = [
     name: "inspect_domain_intel", endpoint: "POST /v1/domain-intel", price_usd: 0.01,
     description: DESCRIPTIONS["/v1/domain-intel"],
     input_schema: { type: "object", properties: { domain: { type: "string", example: "stripe.com" } }, required: ["domain"] },
+    output_schema: { type: "object", properties: { domain: { type: "string" }, dns: { type: "object" },
+      ssl: { type: "object" }, tech_stack: { type: "array" }, business_meta: { type: "object" } } },
     example: { domain: "stripe.com" },
   },
   {
     name: "audit_agent_readiness", endpoint: "POST /v1/agent-readiness", price_usd: 0.015,
     description: DESCRIPTIONS["/v1/agent-readiness"],
     input_schema: { type: "object", properties: { url: { type: "string", example: "https://example.com" } }, required: ["url"] },
+    output_schema: { type: "object", properties: { score: { type: "integer" }, grade: { type: "string" },
+      robots_txt: { type: "object" }, llms_txt: { type: "object" }, actionable_fixes: { type: "array" } } },
     example: { url: "https://example.com" },
   },
   {
@@ -424,6 +428,7 @@ const TOOLS = [
     input_schema: { type: "object", properties: { items: { type: "array", maxItems: 10,
       items: { type: "object", properties: { url: { type: "string" }, claim_or_quote: { type: "string" } }, required: ["url", "claim_or_quote"] } } },
       required: ["items"] },
+    output_schema: { type: "object", properties: { summary: { type: "object" }, results: { type: "array" } } },
     example: { items: [{ url: "https://example.com", claim_or_quote: "Example Domain" }] },
   },
 ];
@@ -433,72 +438,101 @@ function catalog(base) {
     description: "Deterministic web-truth tools for AI agents: domain intel, agent-readiness (GEO) audit, citation verification. No LLM in the loop; one JSON call instead of crawling.",
     base_url: base,
     payment: { protocol: "x402", scheme: "exact", network: "base-mainnet", asset: "USDC", asset_address: USDC_BASE },
-    tools: TOOLS,
-    free_endpoints: ["GET /v1/catalog", "GET /health", "GET /.well-known/x402", "GET /.well-known/agent-card.json", "GET /llms.txt"],
-    mcp: { endpoint: "POST /mcp", transport: "streamable-http (JSON-RPC)", note: "Paid tools require x402 payment header on the /mcp request." },
+    tools: TOOLS.map((t) => ({ ...t, url: `${base}${t.endpoint.split(" ")[1]}` })),
+    free_endpoints: [`GET ${base}/v1/catalog`, `GET ${base}/health`, `GET ${base}/.well-known/x402`, `GET ${base}/.well-known/agent-card.json`, `GET ${base}/llms.txt`],
+    mcp: { endpoint: `POST ${base}/mcp`, url: `${base}/mcp`, transport: "streamable-http (JSON-RPC)", note: "Paid tools require x402 payment header on the /mcp request." },
   };
 }
-const LLMS_TXT = `# WebTruth Agent API
+function llmsTxt(base) { return `# WebTruth Agent API
 
 Deterministic web-truth tools for AI agents. Instead of crawling pages and
 burning LLM tokens, pay $0.01-$0.02 USDC (x402, Base) for one JSON answer.
 
 ## Endpoints
-- GET /v1/catalog — free. Tool list, prices, schemas, examples.
-- POST /v1/domain-intel — $0.01. Body: {"domain":"stripe.com"}.
+- GET ${base}/v1/catalog — free. Tool list, prices, schemas, examples.
+- POST ${base}/v1/domain-intel — $0.01. Body: {"domain":"stripe.com"}.
   Returns DNS (A/AAAA/MX, email provider, SPF/DMARC), SSL validity,
   tech stack, business meta (title, description, og:image, social links,
   public emails), redirect chain.
-- POST /v1/agent-readiness — $0.015. Body: {"url":"https://example.com"}.
+- POST ${base}/v1/agent-readiness — $0.015. Body: {"url":"https://example.com"}.
   Returns robots.txt AI-crawler policy (GPTBot, ClaudeBot, PerplexityBot,
   Google-Extended, ...), llms.txt status, well-known files, JSON-LD,
   0-100 score with grade and actionable fixes.
-- POST /v1/verify-citations — $0.02. Body: {"items":[{"url":"...",
+- POST ${base}/v1/verify-citations — $0.02. Body: {"items":[{"url":"...",
   "claim_or_quote":"..."}]} (max 10). Returns per-item status
   verified/partial/not_found/dead_url with token match score and snippet.
-- POST /mcp — MCP JSON-RPC (tools/list free; tools/call paid per tool).
+- POST ${base}/mcp — MCP JSON-RPC (tools/list free; tools/call paid per tool).
 
 ## Payment
 x402 exact scheme, USDC on Base (eip155:8453). Unpaid requests return
-HTTP 402 with an \`accepts\` array. Discovery: /.well-known/x402
-`;
+HTTP 402 with an \`accepts\` array. Discovery: ${base}/.well-known/x402
+`; }
 
 // ---------- x402 gate ----------
-function accepts(path, env) {
+function isSandbox(env) { return String(env.X402_SANDBOX ?? "false").toLowerCase() === "true"; }
+function network(env) { return env.X402_NETWORK || "base-mainnet"; }
+function configError(env) {
+  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false" || isSandbox(env)) return null;
+  const missing = [];
+  if (!env.PAY_TO_ADDRESS) missing.push("PAY_TO_ADDRESS");
+  if (!env.FACILITATOR_URL) missing.push("FACILITATOR_URL");
+  return missing.length
+    ? `server misconfigured: missing ${missing.join(", ")} (set them, or X402_SANDBOX=true for local testing)`
+    : null;
+}
+function toolFor(path) { return TOOLS.find((t) => t.endpoint.endsWith(path)); }
+function accepts(path, env, base) {
+  const tool = toolFor(path);
   return [{
     scheme: "exact",
-    network: "base-mainnet",
+    network: network(env),
     maxAmountRequired: String(PRICES[path]),
-    resource: path,
+    resource: base ? `${base}${path}` : path,
     description: DESCRIPTIONS[path],
     mimeType: "application/json",
     payTo: env.PAY_TO_ADDRESS || "",
     maxTimeoutSeconds: 60,
     asset: USDC_BASE,
     extra: { name: "USD Coin", version: "2", chainId: 8453 },
+    outputSchema: {
+      input: { type: "http", method: "POST", bodyType: "json", bodyFields: tool?.input_schema?.properties || {} },
+      output: tool?.output_schema || { type: "object" },
+    },
   }];
 }
-async function paymentOk(request, path, env) {
-  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false") return [true, "disabled"];
+function paymentRequired(path, env, base, why) {
+  const tool = toolFor(path);
+  return json(402, {
+    x402Version: 1, error: why, accepts: accepts(path, env, base),
+    discovery: { description: DESCRIPTIONS[path], input_schema: tool?.input_schema, output_schema: tool?.output_schema },
+  });
+}
+// Returns [ok, reason, httpStatusIfNotOk]. Fail-closed on any facilitator problem.
+async function paymentOk(request, path, env, base) {
+  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false") return [true, "disabled", 200];
+  const cfg = configError(env);
+  if (cfg) return [false, cfg, 500];
   const header = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT") || "";
-  if (!header) return [false, "payment required"];
-  if (String(env.X402_SANDBOX ?? "").toLowerCase() === "true")
-    return [["sandbox-ok", "test-paid"].includes(header.trim()), "sandbox"];
-  const facilitator = String(env.FACILITATOR_URL || "").replace(/\/$/, "");
-  if (!facilitator) return [false, "FACILITATOR_URL not configured; cannot verify payment"];
-  const body = JSON.stringify({ paymentPayload: header, paymentRequirements: accepts(path, env)[0] });
+  if (!header) return [false, "payment required", 402];
+  if (isSandbox(env)) return [["sandbox-ok", "test-paid"].includes(header.trim()), "sandbox", 402];
+  const facilitator = String(env.FACILITATOR_URL).replace(/\/$/, "");
+  const body = JSON.stringify({ paymentPayload: header, paymentRequirements: accepts(path, env, base)[0] });
   try {
-    for (const step of ["verify", "settle"]) {
-      const resp = await fetch(`${facilitator}/${step}`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body,
-      });
-      const data = await resp.json();
-      if (step === "verify" && !data.isValid)
-        return [false, `facilitator rejected payment: ${data.invalidReason || "unknown"}`];
-    }
-    return [true, "facilitator"];
+    const vResp = await fetch(`${facilitator}/verify`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body,
+    });
+    const vData = await vResp.json().catch(() => null);
+    if (!vResp.ok || !vData || vData.isValid !== true)
+      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402];
+    const sResp = await fetch(`${facilitator}/settle`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body,
+    });
+    const sData = await sResp.json().catch(() => null);
+    if (!sResp.ok || !sData || sData.success !== true)
+      return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402];
+    return [true, "facilitator", 200];
   } catch (e) {
-    return [false, `facilitator error: ${e.message}`];
+    return [false, `facilitator error: ${e.message}`, 502];
   }
 }
 
@@ -514,7 +548,7 @@ async function runTool(name, args) {
   if (name === "verify_citations") return verifyCitations(args || {});
   throw new Error(`unknown tool: ${name}`);
 }
-async function handleMcp(request, env) {
+async function handleMcp(request, env, base) {
   let rpc;
   try { rpc = await request.json(); } catch { return json(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
   const { id = null, method, params = {} } = rpc;
@@ -530,8 +564,8 @@ async function handleMcp(request, env) {
   if (method === "tools/call") {
     const path = TOOL_TO_PATH[params.name];
     if (!path) return fail(-32602, `unknown tool: ${params.name}`);
-    const [ok, why] = await paymentOk(request, path, env);
-    if (!ok) return json(402, { x402Version: 1, error: why, accepts: accepts(path, env) });
+    const [ok, why, status] = await paymentOk(request, path, env, base);
+    if (!ok) return status === 402 ? paymentRequired(path, env, base, why) : json(status, { error: why });
     try {
       const data = await runTool(params.name, params.arguments || {});
       return reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
@@ -547,7 +581,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/$/, "") || "/";
-    const base = env.PUBLIC_BASE_URL || url.origin;
+    const base = String(env.PUBLIC_BASE_URL || url.origin).replace(/\/$/, "");
 
     if (request.method === "OPTIONS")
       return new Response(null, { headers: { "Access-Control-Allow-Origin": "*",
@@ -561,7 +595,7 @@ export default {
       if (path === "/.well-known/x402")
         return json(200, {
           x402Version: 1,
-          resources: Object.keys(PRICES).map((p) => ({ resource: `${base}${p}`, method: "POST", accepts: accepts(p, env) })),
+          resources: Object.keys(PRICES).map((p) => ({ resource: `${base}${p}`, method: "POST", description: DESCRIPTIONS[p], accepts: accepts(p, env, base) })),
           free: [{ resource: `${base}/v1/catalog`, method: "GET" }],
         });
       if (path === "/.well-known/agent-card.json")
@@ -571,19 +605,19 @@ export default {
           url: base, version: "1.0.0",
           capabilities: TOOLS.map((t) => t.name),
           endpoints: { catalog: `${base}/v1/catalog`, mcp: `${base}/mcp` },
-          payment: { protocol: "x402", network: "base-mainnet", asset: "USDC" },
+          payment: { protocol: "x402", network: network(env), asset: "USDC", payTo: env.PAY_TO_ADDRESS || "" },
         });
       if (path === "/llms.txt")
-        return new Response(LLMS_TXT, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        return new Response(llmsTxt(base), { headers: { "Content-Type": "text/plain; charset=utf-8" } });
       return json(404, { error: "not found", path,
         paths: ["/", "/health", "/v1/catalog", ...Object.keys(PRICES), "/mcp", "/.well-known/x402", "/.well-known/agent-card.json", "/llms.txt"] });
     }
 
     if (request.method === "POST") {
-      if (path === "/mcp") return handleMcp(request, env);
+      if (path === "/mcp") return handleMcp(request, env, base);
       if (!(path in PRICES)) return json(404, { error: "not found", path });
-      const [ok, why] = await paymentOk(request, path, env);
-      if (!ok) return json(402, { x402Version: 1, error: why, accepts: accepts(path, env) });
+      const [ok, why, status] = await paymentOk(request, path, env, base);
+      if (!ok) return status === 402 ? paymentRequired(path, env, base, why) : json(status, { error: why });
       let payload;
       try { payload = await request.json(); }
       catch { return json(400, { error: "invalid JSON body" }); }
