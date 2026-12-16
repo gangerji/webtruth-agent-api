@@ -1,0 +1,601 @@
+// WebTruth Agent API — Cloudflare Worker (single file, no dependencies)
+// Domain intel, agent-readiness (GEO) audit, and citation verification for AI agents.
+// Deploy: Cloudflare dashboard → Workers & Pages → Create → paste this file → Deploy.
+// Env vars (Settings → Variables): PAY_TO_ADDRESS (Base wallet for USDC),
+//   X402_SANDBOX="true" (sandbox-ok / test-paid header passes),
+//   FACILITATOR_URL (x402 facilitator base URL for /verify + /settle),
+//   PUBLIC_BASE_URL (optional, for discovery documents).
+
+const USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const PRICES = {
+  "/v1/domain-intel": 10000,      // $0.01
+  "/v1/agent-readiness": 15000,   // $0.015
+  "/v1/verify-citations": 20000,  // $0.02
+}; // USDC atomic units (6 decimals)
+const DESCRIPTIONS = {
+  "/v1/domain-intel": "Domain intel: DNS, email stack, SSL, tech stack, business meta in one JSON ($0.01)",
+  "/v1/agent-readiness": "Agent-readiness / GEO audit: robots AI policy, llms.txt, well-known, JSON-LD, score ($0.015)",
+  "/v1/verify-citations": "Citation verification: URL liveness + claim/quote match against page text ($0.02)",
+};
+const UA = "WebTruth-Agent-API/1.0 (+https://webtruth.example)";
+
+// ---------- helpers ----------
+function json(code, obj) {
+  return new Response(JSON.stringify(obj, null, 2), {
+    status: code,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" },
+  });
+}
+function normalizeDomain(input) {
+  let s = String(input ?? "").trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, "").replace(/^www\./, "");
+  s = s.split("/")[0].split("?")[0].split("#")[0].split("@").pop();
+  s = s.replace(/:\d+$/, "").replace(/\.$/, "");
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(s))
+    throw new Error(`invalid domain: ${input}`);
+  return s;
+}
+function normalizeUrl(input) {
+  let s = String(input ?? "").trim();
+  if (!/^https?:\/\//i.test(s)) s = "https://" + s;
+  const u = new URL(s);
+  if (!["http:", "https:"].includes(u.protocol)) throw new Error(`unsupported protocol: ${input}`);
+  return u;
+}
+async function fetchTimeout(url, opts = {}, ms = 10000) {
+  return fetch(url, {
+    ...opts,
+    headers: { "User-Agent": UA, Accept: "*/*", ...(opts.headers || {}) },
+    signal: AbortSignal.timeout(ms),
+  });
+}
+// Follow redirects manually, recording the chain. Returns {resp, chain, finalUrl}
+async function fetchChain(startUrl, opts = {}, ms = 10000, maxHops = 5) {
+  const chain = [];
+  let current = startUrl;
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const resp = await fetchTimeout(current, { ...opts, redirect: "manual" }, ms);
+    chain.push({ url: current, status: resp.status });
+    const loc = resp.headers.get("location");
+    if ([301, 302, 303, 307, 308].includes(resp.status) && loc && hop < maxHops) {
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    return { resp, chain, finalUrl: current };
+  }
+  throw new Error("too many redirects");
+}
+async function readTextCapped(resp, cap = 600000) {
+  const buf = await resp.arrayBuffer();
+  const slice = buf.byteLength > cap ? buf.slice(0, cap) : buf;
+  return new TextDecoder("utf-8", { fatal: false }).decode(slice);
+}
+function stripHtml(html) {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function metaContent(html, key) {
+  const re = new RegExp(
+    `<meta[^>]+(?:name|property)=["']${key}["'][^>]*>`, "i");
+  const tag = html.match(re)?.[0];
+  if (!tag) return null;
+  return tag.match(/content=["']([^"']*)["']/i)?.[1]?.trim() || null;
+}
+
+// ---------- DNS over HTTPS ----------
+async function dnsQuery(name, type) {
+  try {
+    const r = await fetchTimeout(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${type}`,
+      { headers: { Accept: "application/dns-json" } }, 6000);
+    if (!r.ok) return [];
+    const data = await r.json();
+    return (data.Answer || []).map((a) => String(a.data).replace(/^"|"$/g, ""));
+  } catch { return []; }
+}
+function emailProvider(mx) {
+  const joined = mx.join(" ").toLowerCase();
+  if (!mx.length) return "none";
+  if (/google|googlemail|aspmx/.test(joined)) return "google_workspace";
+  if (/outlook|microsoft|protection\.outlook/.test(joined)) return "microsoft_365";
+  if (/zoho/.test(joined)) return "zoho";
+  if (/protonmail|proton\.me/.test(joined)) return "proton";
+  if (/amazonses|awsapps/.test(joined)) return "amazon";
+  return "custom";
+}
+
+// ---------- tech stack signatures ----------
+const TECH_SIGNATURES = [
+  ["Cloudflare", (h, html) => h.includes("cloudflare") || html.includes("cdn-cgi")],
+  ["Vercel", (h) => h.includes("vercel")],
+  ["Netlify", (h) => h.includes("netlify")],
+  ["AWS", (h) => /amazon|cloudfront|awselb/.test(h)],
+  ["Nginx", (h) => h.includes("nginx")],
+  ["Apache", (h) => h.includes("apache")],
+  ["Shopify", (h, html) => h.includes("shopify") || html.includes("cdn.shopify.com")],
+  ["WordPress", (h, html) => html.includes("wp-content") || html.includes("wp-includes")],
+  ["Next.js", (h, html) => html.includes("__next") || html.includes("/_next/")],
+  ["React", (h, html) => html.includes("react") && (html.includes("data-reactroot") || html.includes("__next") || html.includes("react-dom"))],
+  ["Vue.js", (h, html) => html.includes("__vue__") || html.includes("vue.js") || html.includes("vue.global")],
+  ["Nuxt", (h, html) => html.includes("__nuxt")],
+  ["Svelte", (h, html) => html.includes("svelte")],
+  ["Tailwind CSS", (h, html) => html.includes("tailwind")],
+  ["Stripe", (h, html) => html.includes("js.stripe.com") || html.includes("stripe.com/v3")],
+  ["Google Analytics 4", (h, html) => /gtag\(|googletagmanager\.com\/gtag|G-[A-Z0-9]{6,}/.test(html)],
+  ["Google Tag Manager", (h, html) => html.includes("googletagmanager.com/gtm.js")],
+  ["HubSpot", (h, html) => html.includes("hs-scripts.com") || html.includes("hubspot")],
+  ["Intercom", (h, html) => html.includes("intercom")],
+  ["Segment", (h, html) => html.includes("cdn.segment.com")],
+  ["Sentry", (h, html) => html.includes("sentry")],
+  ["Framer", (h, html) => html.includes("framerusercontent") || html.includes("framer.com")],
+  ["Webflow", (h, html) => html.includes("webflow")],
+  ["Wix", (h, html) => html.includes("wix.com") || html.includes("wixstatic")],
+  ["Squarespace", (h, html) => html.includes("squarespace")],
+  ["Ghost", (h, html) => html.includes("ghost.io") || /content=["']Ghost/.test(html)],
+];
+function detectTech(headers, html) {
+  const h = [...headers.entries()].map(([k, v]) => `${k}: ${v}`).join("\n").toLowerCase();
+  const lower = html.toLowerCase();
+  return TECH_SIGNATURES.filter(([, fn]) => { try { return fn(h, lower); } catch { return false; } })
+    .map(([name]) => name);
+}
+function socialLinks(html) {
+  const out = {};
+  const patterns = {
+    twitter_x: /https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/([A-Za-z0-9_]+)/i,
+    linkedin: /https?:\/\/(?:www\.)?linkedin\.com\/(?:company|in)\/([A-Za-z0-9\-_%]+)/i,
+    github: /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9\-]+)/i,
+    youtube: /https?:\/\/(?:www\.)?youtube\.com\/(?:@|channel\/|c\/)([A-Za-z0-9\-_]+)/i,
+    instagram: /https?:\/\/(?:www\.)?instagram\.com\/([A-Za-z0-9_.]+)/i,
+    facebook: /https?:\/\/(?:www\.)?facebook\.com\/([A-Za-z0-9_.]+)/i,
+  };
+  for (const [k, re] of Object.entries(patterns)) {
+    const m = html.match(re);
+    if (m && !/^(share|intent|sharer|home|login)$/i.test(m[1])) out[k] = m[0];
+  }
+  return out;
+}
+function publicEmails(html) {
+  const found = new Set();
+  for (const m of html.matchAll(/mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi)) found.add(m[1].toLowerCase());
+  for (const m of html.matchAll(/\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?:com|io|co|net|org|kr|ai|dev))\b/gi)) {
+    const e = m[1].toLowerCase();
+    if (!/\.(png|jpg|jpeg|gif|svg|webp)$/.test(e) && !e.includes("example.")) found.add(e);
+  }
+  return [...found].slice(0, 10);
+}
+
+// ---------- tool: domain-intel ----------
+async function domainIntel(payload) {
+  const domain = normalizeDomain(payload.domain || payload.url || "");
+  const [a, aaaa, mxRaw, txt, dmarcTxt] = await Promise.all([
+    dnsQuery(domain, "A"), dnsQuery(domain, "AAAA"), dnsQuery(domain, "MX"),
+    dnsQuery(domain, "TXT"), dnsQuery(`_dmarc.${domain}`, "TXT"),
+  ]);
+  const mx = mxRaw.map((r) => r.replace(/^\d+\s+/, "").replace(/\.$/, ""));
+
+  let httpStatus = null, finalUrl = null, chain = [], html = "", headers = new Headers();
+  let sslValid = false, fetchError = null;
+  try {
+    const r = await fetchChain(`https://${domain}/`, {}, 10000);
+    httpStatus = r.resp.status; finalUrl = r.finalUrl; chain = r.chain; headers = r.resp.headers;
+    sslValid = true; // HTTPS handshake + response succeeded
+    html = await readTextCapped(r.resp);
+  } catch (e) {
+    fetchError = e.message;
+    try { // fall back to http to distinguish SSL failure from dead domain
+      const r = await fetchChain(`http://${domain}/`, {}, 8000);
+      httpStatus = r.resp.status; finalUrl = r.finalUrl; chain = r.chain; headers = r.resp.headers;
+      html = await readTextCapped(r.resp);
+    } catch { /* keep fetchError */ }
+  }
+
+  return {
+    domain,
+    final_url: finalUrl,
+    http_status: httpStatus,
+    redirect_chain: chain,
+    dns: {
+      a_records: a, aaaa_records: aaaa, mx_records: mx,
+      email_provider: emailProvider(mx),
+      has_spf: txt.some((t) => /v=spf1/i.test(t)),
+      has_dmarc: dmarcTxt.some((t) => /v=DMARC1/i.test(t)),
+      txt_records: txt.slice(0, 10),
+    },
+    ssl: {
+      valid: sslValid,
+      note: sslValid
+        ? "HTTPS handshake succeeded. Certificate issuer/expiry are not exposed to Workers; check CT logs for detail."
+        : `HTTPS failed${fetchError ? `: ${fetchError}` : ""}`,
+    },
+    tech_stack: html ? detectTech(headers, html) : [],
+    server_header: headers.get("server"),
+    business_meta: {
+      title: html.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1]?.trim() || null,
+      description: metaContent(html, "description") || metaContent(html, "og:description"),
+      og_image: metaContent(html, "og:image"),
+      og_site_name: metaContent(html, "og:site_name"),
+      social_links: socialLinks(html),
+      public_emails: publicEmails(html),
+    },
+    ...(fetchError && !finalUrl ? { fetch_error: fetchError } : {}),
+  };
+}
+
+// ---------- tool: agent-readiness ----------
+const AI_BOTS = ["GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-User",
+  "PerplexityBot", "Google-Extended", "CCBot", "Applebot-Extended", "Bytespider", "meta-externalagent"];
+function parseRobots(text) {
+  // Returns {botName: "allowed"|"disallowed"|"unspecified"} for AI_BOTS.
+  const groups = []; // {agents:[], rules:[{type,path}]}
+  let current = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const m = line.match(/^([A-Za-z-]+)\s*:\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1].toLowerCase(), value = m[2].trim();
+    if (key === "user-agent") {
+      if (!current || current.rules.length) { current = { agents: [], rules: [] }; groups.push(current); }
+      current.agents.push(value.toLowerCase());
+    } else if ((key === "allow" || key === "disallow") && current) {
+      current.rules.push({ type: key, path: value });
+    }
+  }
+  const policy = {};
+  for (const bot of AI_BOTS) {
+    const specific = groups.find((g) => g.agents.includes(bot.toLowerCase()));
+    const star = groups.find((g) => g.agents.includes("*"));
+    const group = specific || star;
+    if (!group) { policy[bot] = "unspecified"; continue; }
+    const rootDisallow = group.rules.some((r) => r.type === "disallow" && (r.path === "/" || r.path === "/*"));
+    const rootAllow = group.rules.some((r) => r.type === "allow" && r.path === "/");
+    if (specific) policy[bot] = rootDisallow && !rootAllow ? "disallowed" : "allowed";
+    else policy[bot] = rootDisallow && !rootAllow ? "disallowed" : "unspecified";
+  }
+  return policy;
+}
+async function headOrGet(url) {
+  try {
+    const r = await fetchTimeout(url, { redirect: "follow" }, 8000);
+    return r;
+  } catch { return null; }
+}
+async function agentReadiness(payload) {
+  const base = normalizeUrl(payload.url || payload.domain || "");
+  const origin = base.origin;
+  const fixes = [];
+  let score = 0;
+
+  // robots.txt (25 pts)
+  let robotsPolicy = Object.fromEntries(AI_BOTS.map((b) => [b, "unspecified"]));
+  let robotsExists = false;
+  const robotsResp = await headOrGet(`${origin}/robots.txt`);
+  if (robotsResp && robotsResp.ok) {
+    robotsExists = true;
+    robotsPolicy = parseRobots(await readTextCapped(robotsResp, 200000));
+    score += 10;
+    const allowed = AI_BOTS.filter((b) => robotsPolicy[b] === "allowed").length;
+    const disallowed = AI_BOTS.filter((b) => robotsPolicy[b] === "disallowed").length;
+    score += Math.round(15 * (allowed + (AI_BOTS.length - allowed - disallowed) * 0.5) / AI_BOTS.length);
+    if (disallowed) fixes.push(`${disallowed} AI crawler(s) are disallowed in robots.txt; allow GPTBot/ClaudeBot/PerplexityBot if you want AI search visibility.`);
+  } else fixes.push("No robots.txt found; add one with explicit AI crawler rules.");
+
+  // llms.txt (25 pts)
+  let llms = { exists: false, url: `${origin}/llms.txt`, bytes: 0, estimated_tokens: 0, has_markdown_links: false };
+  const llmsResp = await headOrGet(`${origin}/llms.txt`);
+  if (llmsResp && llmsResp.ok) {
+    const text = await readTextCapped(llmsResp, 200000);
+    if (text.trim().length > 20 && !/<html/i.test(text.slice(0, 500))) {
+      llms = { exists: true, url: `${origin}/llms.txt`, bytes: text.length,
+        estimated_tokens: Math.ceil(text.length / 4), has_markdown_links: /\[[^\]]+\]\([^)]+\)/.test(text) };
+      score += llms.has_markdown_links ? 25 : 18;
+      if (!llms.has_markdown_links) fixes.push("llms.txt exists but has no markdown links; link your key pages.");
+    } else fixes.push("llms.txt URL returns HTML, not a text file; serve a real llms.txt.");
+  } else fixes.push("No llms.txt; add one summarizing your site for LLM agents (llmstxt.org).");
+
+  // well-known + sitemap (20 pts)
+  const wk = {};
+  for (const [key, path, pts] of [
+    ["agent_card_json", "/.well-known/agent-card.json", 8],
+    ["x402", "/.well-known/x402", 4],
+    ["sitemap_xml", "/sitemap.xml", 8],
+  ]) {
+    const r = await headOrGet(origin + path);
+    wk[key] = !!(r && r.ok);
+    if (wk[key]) score += pts;
+  }
+  if (!wk.agent_card_json) fixes.push("No /.well-known/agent-card.json; publish one so agents can discover your capabilities.");
+  if (!wk.sitemap_xml) fixes.push("No /sitemap.xml; add one for crawler discovery.");
+
+  // homepage structured data + meta (30 pts)
+  let jsonLdCount = 0; const schemaTypes = new Set();
+  let hasTitle = false, hasDescription = false, hasOg = false;
+  try {
+    const r = await fetchChain(base.toString(), {}, 10000);
+    const html = await readTextCapped(r.resp);
+    for (const m of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+      jsonLdCount++;
+      try {
+        const parsed = JSON.parse(m[1]);
+        const items = Array.isArray(parsed) ? parsed : [parsed, ...(parsed["@graph"] || [])];
+        for (const it of items) if (it && it["@type"]) schemaTypes.add(String(it["@type"]));
+      } catch { /* invalid JSON-LD still counts as attempt */ }
+    }
+    hasTitle = /<title[^>]*>[^<]{3,}<\/title>/i.test(html);
+    hasDescription = !!metaContent(html, "description");
+    hasOg = !!metaContent(html, "og:title");
+  } catch { fixes.push("Homepage could not be fetched; check availability."); }
+  if (jsonLdCount) score += 15; else fixes.push("No JSON-LD structured data; add schema.org markup (Organization, WebSite, FAQ).");
+  if (hasTitle) score += 5;
+  if (hasDescription) score += 5; else fixes.push("No meta description; agents use it as your summary.");
+  if (hasOg) score += 5; else fixes.push("No Open Graph tags; add og:title/og:description/og:image.");
+
+  score = Math.max(0, Math.min(100, score));
+  const grade = score >= 85 ? "A" : score >= 70 ? "B" : score >= 55 ? "C" : score >= 40 ? "D" : "F";
+  return {
+    url: base.toString(), origin, score, grade,
+    robots_txt: { exists: robotsExists, ai_policy: robotsPolicy },
+    llms_txt: llms,
+    well_known: wk,
+    structured_data: { json_ld_count: jsonLdCount, schema_types: [...schemaTypes] },
+    meta: { has_title: hasTitle, has_description: hasDescription, has_open_graph: hasOg },
+    actionable_fixes: fixes,
+  };
+}
+
+// ---------- tool: verify-citations ----------
+function tokens(text) {
+  return text.toLowerCase().replace(/[^a-z0-9가-힣\s]/g, " ").split(/\s+/).filter((t) => t.length > 1);
+}
+async function verifyOne(item) {
+  const claim = String(item.claim_or_quote ?? item.claim ?? "").trim();
+  let url;
+  try { url = normalizeUrl(item.url).toString(); }
+  catch { return { url: item.url, final_url: null, http_status: null, status: "dead_url", match_score: 0, matched_snippet: null, page_title: null, error: "invalid url" }; }
+  let resp, finalUrl;
+  try {
+    const r = await fetchChain(url, {}, 10000);
+    resp = r.resp; finalUrl = r.finalUrl;
+  } catch (e) {
+    return { url, final_url: null, http_status: null, status: "dead_url", match_score: 0, matched_snippet: null, page_title: null, error: e.message };
+  }
+  const html = await readTextCapped(resp);
+  const title = html.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1]?.trim() || null;
+  if (resp.status >= 400)
+    return { url, final_url: finalUrl, http_status: resp.status, status: "dead_url", match_score: 0, matched_snippet: null, page_title: title };
+  const pageText = stripHtml(html);
+  const pageLower = pageText.toLowerCase();
+  const claimLower = claim.toLowerCase().replace(/\s+/g, " ");
+  let matchScore = 0, snippet = null;
+  if (claimLower && pageLower.includes(claimLower)) {
+    matchScore = 1;
+    const idx = pageLower.indexOf(claimLower);
+    snippet = pageText.slice(Math.max(0, idx - 80), idx + claim.length + 80);
+  } else {
+    const claimTokens = [...new Set(tokens(claim))];
+    if (claimTokens.length) {
+      const pageTokenSet = new Set(tokens(pageText));
+      const hit = claimTokens.filter((t) => pageTokenSet.has(t));
+      matchScore = Math.round((hit.length / claimTokens.length) * 1000) / 1000;
+      if (hit.length) {
+        const idx = pageLower.indexOf(hit[0]);
+        if (idx >= 0) snippet = pageText.slice(Math.max(0, idx - 80), idx + 200);
+      }
+    }
+  }
+  const status = matchScore >= 0.85 ? "verified" : matchScore >= 0.45 ? "partial" : "not_found";
+  return { url, final_url: finalUrl, http_status: resp.status, status, match_score: matchScore, matched_snippet: snippet, page_title: title };
+}
+async function verifyCitations(payload) {
+  const items = Array.isArray(payload.items) ? payload.items.slice(0, 10) : [];
+  if (!items.length) throw new Error("items array required (1-10 entries of {url, claim_or_quote})");
+  const results = await Promise.all(items.map(verifyOne));
+  const summary = { total: results.length, verified: 0, partial: 0, not_found: 0, dead_url: 0 };
+  for (const r of results) summary[r.status]++;
+  return { summary, results };
+}
+
+// ---------- catalog / discovery ----------
+const TOOLS = [
+  {
+    name: "inspect_domain_intel", endpoint: "POST /v1/domain-intel", price_usd: 0.01,
+    description: DESCRIPTIONS["/v1/domain-intel"],
+    input_schema: { type: "object", properties: { domain: { type: "string", example: "stripe.com" } }, required: ["domain"] },
+    example: { domain: "stripe.com" },
+  },
+  {
+    name: "audit_agent_readiness", endpoint: "POST /v1/agent-readiness", price_usd: 0.015,
+    description: DESCRIPTIONS["/v1/agent-readiness"],
+    input_schema: { type: "object", properties: { url: { type: "string", example: "https://example.com" } }, required: ["url"] },
+    example: { url: "https://example.com" },
+  },
+  {
+    name: "verify_citations", endpoint: "POST /v1/verify-citations", price_usd: 0.02,
+    description: DESCRIPTIONS["/v1/verify-citations"],
+    input_schema: { type: "object", properties: { items: { type: "array", maxItems: 10,
+      items: { type: "object", properties: { url: { type: "string" }, claim_or_quote: { type: "string" } }, required: ["url", "claim_or_quote"] } } },
+      required: ["items"] },
+    example: { items: [{ url: "https://example.com", claim_or_quote: "Example Domain" }] },
+  },
+];
+function catalog(base) {
+  return {
+    service: "webtruth-agent-api", version: "1.0.0",
+    description: "Deterministic web-truth tools for AI agents: domain intel, agent-readiness (GEO) audit, citation verification. No LLM in the loop; one JSON call instead of crawling.",
+    base_url: base,
+    payment: { protocol: "x402", scheme: "exact", network: "base-mainnet", asset: "USDC", asset_address: USDC_BASE },
+    tools: TOOLS,
+    free_endpoints: ["GET /v1/catalog", "GET /health", "GET /.well-known/x402", "GET /.well-known/agent-card.json", "GET /llms.txt"],
+    mcp: { endpoint: "POST /mcp", transport: "streamable-http (JSON-RPC)", note: "Paid tools require x402 payment header on the /mcp request." },
+  };
+}
+const LLMS_TXT = `# WebTruth Agent API
+
+Deterministic web-truth tools for AI agents. Instead of crawling pages and
+burning LLM tokens, pay $0.01-$0.02 USDC (x402, Base) for one JSON answer.
+
+## Endpoints
+- GET /v1/catalog — free. Tool list, prices, schemas, examples.
+- POST /v1/domain-intel — $0.01. Body: {"domain":"stripe.com"}.
+  Returns DNS (A/AAAA/MX, email provider, SPF/DMARC), SSL validity,
+  tech stack, business meta (title, description, og:image, social links,
+  public emails), redirect chain.
+- POST /v1/agent-readiness — $0.015. Body: {"url":"https://example.com"}.
+  Returns robots.txt AI-crawler policy (GPTBot, ClaudeBot, PerplexityBot,
+  Google-Extended, ...), llms.txt status, well-known files, JSON-LD,
+  0-100 score with grade and actionable fixes.
+- POST /v1/verify-citations — $0.02. Body: {"items":[{"url":"...",
+  "claim_or_quote":"..."}]} (max 10). Returns per-item status
+  verified/partial/not_found/dead_url with token match score and snippet.
+- POST /mcp — MCP JSON-RPC (tools/list free; tools/call paid per tool).
+
+## Payment
+x402 exact scheme, USDC on Base (eip155:8453). Unpaid requests return
+HTTP 402 with an \`accepts\` array. Discovery: /.well-known/x402
+`;
+
+// ---------- x402 gate ----------
+function accepts(path, env) {
+  return [{
+    scheme: "exact",
+    network: "base-mainnet",
+    maxAmountRequired: String(PRICES[path]),
+    resource: path,
+    description: DESCRIPTIONS[path],
+    mimeType: "application/json",
+    payTo: env.PAY_TO_ADDRESS || "",
+    maxTimeoutSeconds: 60,
+    asset: USDC_BASE,
+    extra: { name: "USD Coin", version: "2", chainId: 8453 },
+  }];
+}
+async function paymentOk(request, path, env) {
+  if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false") return [true, "disabled"];
+  const header = request.headers.get("PAYMENT-SIGNATURE") || request.headers.get("X-PAYMENT") || "";
+  if (!header) return [false, "payment required"];
+  if (String(env.X402_SANDBOX ?? "").toLowerCase() === "true")
+    return [["sandbox-ok", "test-paid"].includes(header.trim()), "sandbox"];
+  const facilitator = String(env.FACILITATOR_URL || "").replace(/\/$/, "");
+  if (!facilitator) return [false, "FACILITATOR_URL not configured; cannot verify payment"];
+  const body = JSON.stringify({ paymentPayload: header, paymentRequirements: accepts(path, env)[0] });
+  try {
+    for (const step of ["verify", "settle"]) {
+      const resp = await fetch(`${facilitator}/${step}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body,
+      });
+      const data = await resp.json();
+      if (step === "verify" && !data.isValid)
+        return [false, `facilitator rejected payment: ${data.invalidReason || "unknown"}`];
+    }
+    return [true, "facilitator"];
+  } catch (e) {
+    return [false, `facilitator error: ${e.message}`];
+  }
+}
+
+// ---------- MCP (JSON-RPC over HTTP) ----------
+const TOOL_TO_PATH = {
+  inspect_domain_intel: "/v1/domain-intel",
+  audit_agent_readiness: "/v1/agent-readiness",
+  verify_citations: "/v1/verify-citations",
+};
+async function runTool(name, args) {
+  if (name === "inspect_domain_intel") return domainIntel(args || {});
+  if (name === "audit_agent_readiness") return agentReadiness(args || {});
+  if (name === "verify_citations") return verifyCitations(args || {});
+  throw new Error(`unknown tool: ${name}`);
+}
+async function handleMcp(request, env) {
+  let rpc;
+  try { rpc = await request.json(); } catch { return json(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
+  const { id = null, method, params = {} } = rpc;
+  const reply = (result) => json(200, { jsonrpc: "2.0", id, result });
+  const fail = (code, message) => json(200, { jsonrpc: "2.0", id, error: { code, message } });
+  if (method === "initialize")
+    return reply({ protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "webtruth-agent-api", version: "1.0.0" } });
+  if (method === "notifications/initialized") return new Response(null, { status: 202 });
+  if (method === "ping") return reply({});
+  if (method === "tools/list")
+    return reply({ tools: TOOLS.map((t) => ({ name: t.name, description: `${t.description} Price: $${t.price_usd} via x402.`, inputSchema: t.input_schema })) });
+  if (method === "tools/call") {
+    const path = TOOL_TO_PATH[params.name];
+    if (!path) return fail(-32602, `unknown tool: ${params.name}`);
+    const [ok, why] = await paymentOk(request, path, env);
+    if (!ok) return json(402, { x402Version: 1, error: why, accepts: accepts(path, env) });
+    try {
+      const data = await runTool(params.name, params.arguments || {});
+      return reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
+    } catch (e) {
+      return reply({ content: [{ type: "text", text: `Error: ${e.message}` }], isError: true });
+    }
+  }
+  return fail(-32601, `method not found: ${method}`);
+}
+
+// ---------- router ----------
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/$/, "") || "/";
+    const base = env.PUBLIC_BASE_URL || url.origin;
+
+    if (request.method === "OPTIONS")
+      return new Response(null, { headers: { "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type,PAYMENT-SIGNATURE,X-PAYMENT" } });
+
+    if (request.method === "GET") {
+      if (path === "/health") return json(200, { ok: true, service: "webtruth-agent-api" });
+      if (path === "/") return json(200, catalog(base));
+      if (path === "/v1/catalog") return json(200, catalog(base));
+      if (path === "/.well-known/x402")
+        return json(200, {
+          x402Version: 1,
+          resources: Object.keys(PRICES).map((p) => ({ resource: `${base}${p}`, method: "POST", accepts: accepts(p, env) })),
+          free: [{ resource: `${base}/v1/catalog`, method: "GET" }],
+        });
+      if (path === "/.well-known/agent-card.json")
+        return json(200, {
+          name: "WebTruth Agent API",
+          description: "Domain intel, agent-readiness (GEO) audit, and citation verification for AI agents. Deterministic JSON, x402 micropayments.",
+          url: base, version: "1.0.0",
+          capabilities: TOOLS.map((t) => t.name),
+          endpoints: { catalog: `${base}/v1/catalog`, mcp: `${base}/mcp` },
+          payment: { protocol: "x402", network: "base-mainnet", asset: "USDC" },
+        });
+      if (path === "/llms.txt")
+        return new Response(LLMS_TXT, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      return json(404, { error: "not found", path,
+        paths: ["/", "/health", "/v1/catalog", ...Object.keys(PRICES), "/mcp", "/.well-known/x402", "/.well-known/agent-card.json", "/llms.txt"] });
+    }
+
+    if (request.method === "POST") {
+      if (path === "/mcp") return handleMcp(request, env);
+      if (!(path in PRICES)) return json(404, { error: "not found", path });
+      const [ok, why] = await paymentOk(request, path, env);
+      if (!ok) return json(402, { x402Version: 1, error: why, accepts: accepts(path, env) });
+      let payload;
+      try { payload = await request.json(); }
+      catch { return json(400, { error: "invalid JSON body" }); }
+      try {
+        if (path === "/v1/domain-intel") return json(200, await domainIntel(payload));
+        if (path === "/v1/agent-readiness") return json(200, await agentReadiness(payload));
+        return json(200, await verifyCitations(payload));
+      } catch (e) {
+        return json(400, { error: e.message });
+      }
+    }
+
+    return json(405, { error: "method not allowed" });
+  },
+};
