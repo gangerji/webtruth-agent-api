@@ -437,7 +437,7 @@ function catalog(base) {
     service: "webtruth-agent-api", version: "1.0.0",
     description: "Deterministic web-truth tools for AI agents: domain intel, agent-readiness (GEO) audit, citation verification. No LLM in the loop; one JSON call instead of crawling.",
     base_url: base,
-    payment: { protocol: "x402", scheme: "exact", network: "base-mainnet", asset: "USDC", asset_address: USDC_BASE },
+    payment: { protocol: "x402", scheme: "exact", network: "base", asset: "USDC", asset_address: USDC_BASE },
     tools: TOOLS.map((t) => ({ ...t, url: `${base}${t.endpoint.split(" ")[1]}` })),
     free_endpoints: [`GET ${base}/v1/catalog`, `GET ${base}/health`, `GET ${base}/.well-known/x402`, `GET ${base}/.well-known/agent-card.json`, `GET ${base}/llms.txt`],
     mcp: { endpoint: `POST ${base}/mcp`, url: `${base}/mcp`, transport: "streamable-http (JSON-RPC)", note: "Paid tools require x402 payment header on the /mcp request." },
@@ -470,7 +470,7 @@ HTTP 402 with an \`accepts\` array. Discovery: ${base}/.well-known/x402
 
 // ---------- x402 gate ----------
 function isSandbox(env) { return String(env.X402_SANDBOX ?? "false").toLowerCase() === "true"; }
-function network(env) { return env.X402_NETWORK || "base-mainnet"; }
+function network(env) { const n=String(env.X402_NETWORK||"base").toLowerCase(); return n==="base-mainnet"||n==="eip155:8453" ? "base" : n; }
 function configError(env) {
   if (String(env.X402_ENABLED ?? "true").toLowerCase() === "false" || isSandbox(env)) return null;
   const missing = [];
@@ -493,17 +493,17 @@ function accepts(path, env, base) {
     payTo: env.PAY_TO_ADDRESS || "",
     maxTimeoutSeconds: 60,
     asset: USDC_BASE,
-    extra: { name: "USD Coin", version: "2", chainId: 8453 },
+    extra: { name: "USD Coin", version: "2" },
     outputSchema: {
       input: { type: "http", method: "POST", bodyType: "json", bodyFields: tool?.input_schema?.properties || {} },
       output: tool?.output_schema || { type: "object" },
     },
   }];
 }
-function paymentRequired(path, env, base, why) {
+function paymentRequired(path, env, base, why, detail) {
   const tool = toolFor(path);
   return json(402, {
-    x402Version: 1, error: why, accepts: accepts(path, env, base),
+    x402Version: 1, error: why, ...(detail ? { facilitatorDetail: detail } : {}), accepts: accepts(path, env, base),
     discovery: { description: DESCRIPTIONS[path], input_schema: tool?.input_schema, output_schema: tool?.output_schema },
   });
 }
@@ -516,20 +516,22 @@ async function paymentOk(request, path, env, base) {
   if (!header) return [false, "payment required", 402];
   if (isSandbox(env)) return [["sandbox-ok", "test-paid"].includes(header.trim()), "sandbox", 402];
   const facilitator = String(env.FACILITATOR_URL).replace(/\/$/, "");
-  const body = JSON.stringify({ paymentPayload: header, paymentRequirements: accepts(path, env, base)[0] });
+  let payload; try { payload = JSON.parse(atob(header)); } catch { return [false, "invalid X-PAYMENT header", 402, { stage: "decode" }]; }
+  if (payload.network === "base-mainnet") payload.network = "base";
+  const body = JSON.stringify({ x402Version: 1, paymentPayload: payload, paymentRequirements: accepts(path, env, base)[0] });
   try {
     const vResp = await fetch(`${facilitator}/verify`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body,
     });
-    const vData = await vResp.json().catch(() => null);
+    const vText = await vResp.text(); const vData = (()=>{try{return JSON.parse(vText)}catch{return null}})();
     if (!vResp.ok || !vData || vData.isValid !== true)
-      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402];
+      return [false, `facilitator rejected payment: ${vData?.invalidReason || `verify HTTP ${vResp.status}`}`, 402, { stage: "verify", status: vResp.status, body: vData ?? vText }];
     const sResp = await fetch(`${facilitator}/settle`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body,
     });
-    const sData = await sResp.json().catch(() => null);
+    const sText = await sResp.text(); const sData = (()=>{try{return JSON.parse(sText)}catch{return null}})();
     if (!sResp.ok || !sData || sData.success !== true)
-      return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402];
+      return [false, `payment settlement failed: ${sData?.errorReason || sData?.error || `settle HTTP ${sResp.status}`}`, 402, { stage: "settle", status: sResp.status, body: sData ?? sText }];
     return [true, "facilitator", 200];
   } catch (e) {
     return [false, `facilitator error: ${e.message}`, 502];
@@ -564,8 +566,8 @@ async function handleMcp(request, env, base) {
   if (method === "tools/call") {
     const path = TOOL_TO_PATH[params.name];
     if (!path) return fail(-32602, `unknown tool: ${params.name}`);
-    const [ok, why, status] = await paymentOk(request, path, env, base);
-    if (!ok) return status === 402 ? paymentRequired(path, env, base, why) : json(status, { error: why });
+    const [ok, why, status, detail] = await paymentOk(request, path, env, base);
+    if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
     try {
       const data = await runTool(params.name, params.arguments || {});
       return reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
@@ -616,8 +618,8 @@ export default {
     if (request.method === "POST") {
       if (path === "/mcp") return handleMcp(request, env, base);
       if (!(path in PRICES)) return json(404, { error: "not found", path });
-      const [ok, why, status] = await paymentOk(request, path, env, base);
-      if (!ok) return status === 402 ? paymentRequired(path, env, base, why) : json(status, { error: why });
+      const [ok, why, status, detail] = await paymentOk(request, path, env, base);
+      if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
       let payload;
       try { payload = await request.json(); }
       catch { return json(400, { error: "invalid JSON body" }); }
