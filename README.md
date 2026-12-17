@@ -64,3 +64,4 @@ Cloudflare 대시보드 → Workers & Pages → Create Worker → Edit code에 `
 
 ## 로컬 테스트
 `node test_local.mjs` (실제 도메인 조회 포함)
+
