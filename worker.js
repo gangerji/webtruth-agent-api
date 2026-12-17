@@ -566,7 +566,7 @@ function catalog(base) {
     base_url: base,
     payment: { protocol: "x402", scheme: "exact", network: "base", asset: "USDC", asset_address: USDC_BASE },
     tools: TOOLS.map((t) => ({ ...t, url: `${base}${t.endpoint.split(" ")[1]}` })),
-    free_endpoints: [`GET ${base}/v1/catalog`, `GET ${base}/health`, `GET ${base}/.well-known/x402`, `GET ${base}/.well-known/agent-card.json`, `GET ${base}/llms.txt`],
+    free_endpoints: [`GET ${base}/v1/catalog`, `GET ${base}/health`, `GET ${base}/.well-known/x402`, `GET ${base}/.well-known/agent-card.json`, `GET ${base}/llms.txt`, `GET ${base}/openapi.json`],
     mcp: { endpoint: `POST ${base}/mcp`, url: `${base}/mcp`, transport: "streamable-http (JSON-RPC)", note: "Paid tools require x402 payment header on the /mcp request." },
   };
 }
@@ -594,6 +594,50 @@ burning LLM tokens, pay $0.01-$0.02 USDC (x402, Base) for one JSON answer.
 x402 exact scheme, USDC on Base (eip155:8453). Unpaid requests return
 HTTP 402 with an \`accepts\` array. Discovery: ${base}/.well-known/x402
 `; }
+
+
+// ---------- OpenAPI (x402scan discovery) ----------
+function paymentInfo(path, env) {
+  return {
+    price: { mode: "fixed", currency: "USD", amount: (PRICES[path] / 1e6).toFixed(6) },
+    protocols: [{ x402: { scheme: "exact", network: network(env), payTo: env.PAY_TO_ADDRESS || "", asset: USDC_BASE } }],
+  };
+}
+function openApiDoc(env, base) {
+  const paths = {};
+  for (const t of TOOLS) {
+    const path = t.endpoint.split(" ")[1];
+    paths[path] = { post: {
+      operationId: t.name, summary: t.description, tags: ["WebTruth"],
+      "x-payment-info": paymentInfo(path, env),
+      requestBody: { required: true, content: { "application/json": { schema: t.input_schema, example: t.example } } },
+      responses: {
+        "200": { description: "OK", content: { "application/json": { schema: t.output_schema } } },
+        "400": { description: "Bad Request" },
+        "402": { description: "Payment Required" },
+      },
+    } };
+  }
+  for (const [path, summary] of [
+    ["/v1/catalog", "Free. Tool catalog with prices, schemas, examples."],
+    ["/health", "Free. Health check."],
+    ["/.well-known/x402", "Free. x402 discovery document."],
+    ["/.well-known/agent-card.json", "Free. Agent card."],
+    ["/llms.txt", "Free. LLM-readable service summary."],
+    ["/openapi.json", "Free. This OpenAPI document."],
+  ]) paths[path] = { get: { operationId: "get_" + path.replace(/[^a-z0-9]+/gi, "_"), summary,
+    "x-free": true,
+    responses: { "200": { description: "OK" } } } };
+  return {
+    openapi: "3.1.0",
+    info: { title: "WebTruth Agent API", version: "1.0.0",
+      description: "Deterministic web-truth tools for AI agents: domain intel, agent-readiness (GEO) audit, citation verification. Paid per call via x402 (USDC on Base).",
+      "x-guidance": "Start with GET /v1/catalog (free) for tools, prices and examples. Paid tools are POST /v1/domain-intel ($0.01, {domain}), POST /v1/agent-readiness ($0.015, {url}), POST /v1/verify-citations ($0.02, {items:[{url,claim_or_quote}]} max 10). Unpaid requests return HTTP 402 with x402 accepts; pay USDC on Base and retry with the X-PAYMENT header. An Idempotency-Key header makes retries safe. MCP is also available at POST /mcp." },
+    servers: [{ url: base }],
+    ...(env.PAY_TO_ADDRESS ? { "x-discovery": { ownershipProofs: [env.PAY_TO_ADDRESS] } } : {}),
+    paths,
+  };
+}
 
 // ---------- x402 gate ----------
 function isSandbox(env) { return String(env.X402_SANDBOX ?? "false").toLowerCase() === "true"; }
@@ -738,11 +782,12 @@ export default {
       if (path === "/health") return json(200, { ok: true, service: "webtruth-agent-api" });
       if (path === "/") return json(200, catalog(base));
       if (path === "/v1/catalog") return json(200, catalog(base));
+      if (path === "/openapi.json") return json(200, openApiDoc(env, base));
       if (path === "/.well-known/x402")
         return json(200, {
-          x402Version: 1,
-          resources: Object.keys(PRICES).map((p) => ({ resource: `${base}${p}`, method: "POST", description: DESCRIPTIONS[p], accepts: accepts(p, env, base) })),
-          free: [{ resource: `${base}/v1/catalog`, method: "GET" }],
+          version: 1, x402Version: 1,
+          resources: Object.keys(PRICES).map((p) => `${base}${p}`),
+          ...(env.PAY_TO_ADDRESS ? { ownershipProofs: [env.PAY_TO_ADDRESS] } : {}),
         });
       if (path === "/.well-known/agent-card.json")
         return json(200, {
@@ -756,7 +801,7 @@ export default {
       if (path === "/llms.txt")
         return new Response(llmsTxt(base), { headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS } });
       return json(404, { error: "not found", path,
-        paths: ["/", "/health", "/v1/catalog", ...Object.keys(PRICES), "/mcp", "/.well-known/x402", "/.well-known/agent-card.json", "/llms.txt"] });
+        paths: ["/", "/health", "/v1/catalog", ...Object.keys(PRICES), "/mcp", "/.well-known/x402", "/.well-known/agent-card.json", "/llms.txt", "/openapi.json"] });
     }
 
     if (request.method === "POST") {
