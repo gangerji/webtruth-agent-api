@@ -20,17 +20,105 @@ const DESCRIPTIONS = {
 const UA = "WebTruth-Agent-API/1.0 (+https://webtruth.example)";
 
 // ---------- helpers ----------
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type,PAYMENT-SIGNATURE,X-PAYMENT,Idempotency-Key",
+  "Access-Control-Expose-Headers": "X-PAYMENT-RESPONSE,X-Idempotent-Replay",
+};
 function json(code, obj) {
   return new Response(JSON.stringify(obj, null, 2), {
     status: code,
-    headers: { "Content-Type": "application/json; charset=utf-8", "Access-Control-Allow-Origin": "*" },
+    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS_HEADERS },
   });
+}
+
+// ---------- idempotency (in-memory, per isolate) ----------
+// Same Idempotency-Key + path within TTL returns the cached paid success
+// response instead of settling payment again. Only 200 responses that went
+// through the payment gate are stored.
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const idempotencyCache = new Map(); // key -> {expires, status, contentType, body}
+function idempotencyKey(request, scope) {
+  const raw = (request.headers.get("Idempotency-Key") || "").trim();
+  if (!raw) return null;
+  if (raw.length > 255) throw new Error("Idempotency-Key too long (max 255 chars)");
+  return `${scope}\n${raw}`;
+}
+function idempotencyGet(key) {
+  if (!key) return null;
+  const hit = idempotencyCache.get(key);
+  if (!hit) return null;
+  if (hit.expires <= Date.now()) { idempotencyCache.delete(key); return null; }
+  return new Response(hit.body, {
+    status: hit.status,
+    headers: { "Content-Type": hit.contentType, "X-Idempotent-Replay": "true", ...CORS_HEADERS },
+  });
+}
+async function idempotencyStore(key, response) {
+  if (!key || response.status !== 200) return response;
+  const body = await response.clone().text();
+  if (idempotencyCache.size >= 1000) {
+    const now = Date.now();
+    for (const [k, v] of idempotencyCache) if (v.expires <= now) idempotencyCache.delete(k);
+    while (idempotencyCache.size >= 1000) idempotencyCache.delete(idempotencyCache.keys().next().value);
+  }
+  idempotencyCache.set(key, {
+    expires: Date.now() + IDEMPOTENCY_TTL_MS, status: response.status,
+    contentType: response.headers.get("Content-Type") || "application/json; charset=utf-8", body,
+  });
+  return response;
+}
+// ---------- SSRF guard ----------
+// Block loopback/private/link-local/metadata/reserved hosts before any fetch,
+// and re-check every redirect hop (fetchChain) plus resolved A/AAAA records.
+function isPrivateIPv4(host) {
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [+m[1], +m[2]];
+  if ([+m[1], +m[2], +m[3], +m[4]].some((n) => n > 255)) return true; // malformed: block
+  return a === 0 || a === 10 || a === 127 ||               // this-host, private, loopback
+    (a === 169 && b === 254) ||                            // link-local + cloud metadata
+    (a === 172 && b >= 16 && b <= 31) ||                   // private
+    (a === 192 && b === 168) ||                            // private
+    (a === 100 && b >= 64 && b <= 127) ||                  // CGNAT shared space
+    (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) || // special / benchmarking
+    (a === 192 && b === 2) || (a === 198 && b === 51) || (a === 203 && b === 113) || // TEST-NETs
+    a >= 224;                                              // multicast + reserved + broadcast
+}
+function isPrivateIPv6(host) {
+  let h = host.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  const mapped = h.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return isPrivateIPv4(mapped[1]);
+  const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16), lo = parseInt(mappedHex[2], 16);
+    return isPrivateIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  }
+  if (h === "::" || h === "::1") return true;
+  const first = parseInt(h.split(":")[0] || "0", 16);
+  if ((first & 0xfe00) === 0xfc00) return true;            // fc00::/7 unique-local
+  if ((first & 0xffc0) === 0xfe80) return true;            // fe80::/10 link-local
+  if ((first & 0xff00) === 0xff00) return true;            // multicast
+  if (h.startsWith("2001:db8:") || h === "2001:db8::") return true; // documentation
+  if (h.startsWith("64:ff9b:")) return true;               // NAT64 translation of embedded IPv4
+  return false;
+}
+function assertPublicHost(hostname, original) {
+  const host = String(hostname || "").toLowerCase().replace(/\.$/, "");
+  const blocked =
+    !host || host === "localhost" || host.endsWith(".localhost") ||
+    host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa") ||
+    isPrivateIPv4(host) || (host.includes(":") && isPrivateIPv6(host));
+  if (blocked) throw new Error(`blocked private or metadata host: ${original ?? host}`);
+  return host;
 }
 function normalizeDomain(input) {
   let s = String(input ?? "").trim().toLowerCase();
   s = s.replace(/^https?:\/\//, "").replace(/^www\./, "");
   s = s.split("/")[0].split("?")[0].split("#")[0].split("@").pop();
   s = s.replace(/:\d+$/, "").replace(/\.$/, "");
+  assertPublicHost(s, input);
   if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(s))
     throw new Error(`invalid domain: ${input}`);
   return s;
@@ -40,6 +128,7 @@ function normalizeUrl(input) {
   if (!/^https?:\/\//i.test(s)) s = "https://" + s;
   const u = new URL(s);
   if (!["http:", "https:"].includes(u.protocol)) throw new Error(`unsupported protocol: ${input}`);
+  assertPublicHost(u.hostname, input);
   return u;
 }
 async function fetchTimeout(url, opts = {}, ms = 10000) {
@@ -54,6 +143,9 @@ async function fetchChain(startUrl, opts = {}, ms = 10000, maxHops = 5) {
   const chain = [];
   let current = startUrl;
   for (let hop = 0; hop <= maxHops; hop++) {
+    const hopUrl = new URL(current);
+    assertPublicHost(hopUrl.hostname, current);
+    await assertResolvedPublic(hopUrl.hostname);
     const resp = await fetchTimeout(current, { ...opts, redirect: "manual" }, ms);
     chain.push({ url: current, status: resp.status });
     const loc = resp.headers.get("location");
@@ -100,6 +192,14 @@ async function dnsQuery(name, type) {
     const data = await r.json();
     return (data.Answer || []).map((a) => String(a.data).replace(/^"|"$/g, ""));
   } catch { return []; }
+}
+// DNS-rebinding guard: if the hostname resolves (via DoH) to any private
+// address, refuse to fetch it. IP literals are already checked directly.
+async function assertResolvedPublic(hostname) {
+  if (/^[\d.]+$/.test(hostname) || hostname.includes(":")) return;
+  const [a, aaaa] = await Promise.all([dnsQuery(hostname, "A"), dnsQuery(hostname, "AAAA")]);
+  for (const ip of a) if (isPrivateIPv4(ip.trim())) throw new Error(`blocked private or metadata host: ${hostname} resolves to ${ip.trim()}`);
+  for (const ip of aaaa) if (isPrivateIPv6(ip.trim())) throw new Error(`blocked private or metadata host: ${hostname} resolves to ${ip.trim()}`);
 }
 function emailProvider(mx) {
   const joined = mx.join(" ").toLowerCase();
@@ -181,6 +281,8 @@ async function domainIntel(payload) {
     dnsQuery(domain, "TXT"), dnsQuery(`_dmarc.${domain}`, "TXT"),
   ]);
   const mx = mxRaw.map((r) => r.replace(/^\d+\s+/, "").replace(/\.$/, ""));
+  for (const ip of a) if (isPrivateIPv4(ip.trim())) throw new Error(`blocked private or metadata host: ${domain} resolves to ${ip.trim()}`);
+  for (const ip of aaaa) if (isPrivateIPv6(ip.trim())) throw new Error(`blocked private or metadata host: ${domain} resolves to ${ip.trim()}`);
 
   let httpStatus = null, finalUrl = null, chain = [], html = "", headers = new Headers();
   let sslValid = false, fetchError = null;
@@ -265,8 +367,8 @@ function parseRobots(text) {
 }
 async function headOrGet(url) {
   try {
-    const r = await fetchTimeout(url, { redirect: "follow" }, 8000);
-    return r;
+    const r = await fetchChain(url, {}, 8000);
+    return r.resp;
   } catch { return null; }
 }
 async function agentReadiness(payload) {
@@ -360,12 +462,16 @@ async function verifyOne(item) {
   const claim = String(item.claim_or_quote ?? item.claim ?? "").trim();
   let url;
   try { url = normalizeUrl(item.url).toString(); }
-  catch { return { url: item.url, final_url: null, http_status: null, status: "dead_url", match_score: 0, matched_snippet: null, page_title: null, error: "invalid url" }; }
+  catch (e) {
+    if (/^blocked private/.test(e.message)) throw e;
+    return { url: item.url, final_url: null, http_status: null, status: "dead_url", match_score: 0, matched_snippet: null, page_title: null, error: "invalid url" };
+  }
   let resp, finalUrl;
   try {
     const r = await fetchChain(url, {}, 10000);
     resp = r.resp; finalUrl = r.finalUrl;
   } catch (e) {
+    if (/^blocked private/.test(e.message)) throw e;
     return { url, final_url: null, http_status: null, status: "dead_url", match_score: 0, matched_snippet: null, page_title: null, error: e.message };
   }
   const html = await readTextCapped(resp);
@@ -403,6 +509,27 @@ async function verifyCitations(payload) {
   for (const r of results) summary[r.status]++;
   return { summary, results };
 }
+
+// Validate targets before the payment gate so blocked/invalid requests
+// are rejected with 400 and never charged.
+function validateToolInput(name, args) {
+  const payload = args || {};
+  if (name === "inspect_domain_intel") normalizeDomain(payload.domain || payload.url || "");
+  else if (name === "audit_agent_readiness") normalizeUrl(payload.url || payload.domain || "");
+  else if (name === "verify_citations") {
+    const items = Array.isArray(payload.items) ? payload.items.slice(0, 10) : [];
+    if (!items.length) throw new Error("items array required (1-10 entries of {url, claim_or_quote})");
+    for (const item of items) {
+      try { normalizeUrl(item?.url); }
+      catch (e) { if (/^blocked private/.test(e.message)) throw e; /* other invalid URLs stay per-item dead_url */ }
+    }
+  }
+}
+const PATH_TO_TOOL = {
+  "/v1/domain-intel": "inspect_domain_intel",
+  "/v1/agent-readiness": "audit_agent_readiness",
+  "/v1/verify-citations": "verify_citations",
+};
 
 // ---------- catalog / discovery ----------
 const TOOLS = [
@@ -461,7 +588,7 @@ burning LLM tokens, pay $0.01-$0.02 USDC (x402, Base) for one JSON answer.
 - POST ${base}/v1/verify-citations — $0.02. Body: {"items":[{"url":"...",
   "claim_or_quote":"..."}]} (max 10). Returns per-item status
   verified/partial/not_found/dead_url with token match score and snippet.
-- POST ${base}/mcp — MCP JSON-RPC (tools/list free; tools/call paid per tool).
+- POST ${base}/mcp — MCP JSON-RPC (tools/list and get_service_catalog free; other tools/call paid per tool).
 
 ## Payment
 x402 exact scheme, USDC on Base (eip155:8453). Unpaid requests return
@@ -562,16 +689,35 @@ async function handleMcp(request, env, base) {
   if (method === "notifications/initialized") return new Response(null, { status: 202 });
   if (method === "ping") return reply({});
   if (method === "tools/list")
-    return reply({ tools: TOOLS.map((t) => ({ name: t.name, description: `${t.description} Price: $${t.price_usd} via x402.`, inputSchema: t.input_schema })) });
+    return reply({ tools: [
+      { name: "get_service_catalog",
+        description: "Free. List WebTruth tools, x402 prices, input/output schemas, and examples. No payment required.",
+        inputSchema: { type: "object", properties: {} } },
+      ...TOOLS.map((t) => ({ name: t.name, description: `${t.description} Price: $${t.price_usd} via x402.`, inputSchema: t.input_schema })),
+    ] });
   if (method === "tools/call") {
+    if (params.name === "get_service_catalog") {
+      const data = catalog(base);
+      return reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
+    }
     const path = TOOL_TO_PATH[params.name];
     if (!path) return fail(-32602, `unknown tool: ${params.name}`);
+    try { validateToolInput(params.name, params.arguments || {}); }
+    catch (e) { return json(400, { jsonrpc: "2.0", id, error: { code: -32602, message: e.message } }); }
+    let idemKey;
+    try { idemKey = idempotencyKey(request, `/mcp:${params.name}`); }
+    catch (e) { return json(400, { jsonrpc: "2.0", id, error: { code: -32602, message: e.message } }); }
+    const cached = idempotencyGet(idemKey);
+    if (cached) return cached;
     const [ok, why, status, detail] = await paymentOk(request, path, env, base);
     if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
     try {
       const data = await runTool(params.name, params.arguments || {});
-      return reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
+      return await idempotencyStore(idemKey,
+        reply({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data }));
     } catch (e) {
+      if (/^blocked private/.test(e.message))
+        return json(400, { jsonrpc: "2.0", id, error: { code: -32602, message: e.message } });
       return reply({ content: [{ type: "text", text: `Error: ${e.message}` }], isError: true });
     }
   }
@@ -586,9 +732,7 @@ export default {
     const base = String(env.PUBLIC_BASE_URL || url.origin).replace(/\/$/, "");
 
     if (request.method === "OPTIONS")
-      return new Response(null, { headers: { "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type,PAYMENT-SIGNATURE,X-PAYMENT" } });
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
 
     if (request.method === "GET") {
       if (path === "/health") return json(200, { ok: true, service: "webtruth-agent-api" });
@@ -610,7 +754,7 @@ export default {
           payment: { protocol: "x402", network: network(env), asset: "USDC", payTo: env.PAY_TO_ADDRESS || "" },
         });
       if (path === "/llms.txt")
-        return new Response(llmsTxt(base), { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        return new Response(llmsTxt(base), { headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS } });
       return json(404, { error: "not found", path,
         paths: ["/", "/health", "/v1/catalog", ...Object.keys(PRICES), "/mcp", "/.well-known/x402", "/.well-known/agent-card.json", "/llms.txt"] });
     }
@@ -618,15 +762,24 @@ export default {
     if (request.method === "POST") {
       if (path === "/mcp") return handleMcp(request, env, base);
       if (!(path in PRICES)) return json(404, { error: "not found", path });
-      const [ok, why, status, detail] = await paymentOk(request, path, env, base);
-      if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
       let payload;
       try { payload = await request.json(); }
       catch { return json(400, { error: "invalid JSON body" }); }
+      try { validateToolInput(PATH_TO_TOOL[path], payload); }
+      catch (e) { return json(400, { error: e.message }); }
+      let idemKey;
+      try { idemKey = idempotencyKey(request, path); }
+      catch (e) { return json(400, { error: e.message }); }
+      const cached = idempotencyGet(idemKey);
+      if (cached) return cached;
+      const [ok, why, status, detail] = await paymentOk(request, path, env, base);
+      if (!ok) return status === 402 ? paymentRequired(path, env, base, why, detail) : json(status, { error: why, ...(detail ? { facilitatorDetail: detail } : {}) });
       try {
-        if (path === "/v1/domain-intel") return json(200, await domainIntel(payload));
-        if (path === "/v1/agent-readiness") return json(200, await agentReadiness(payload));
-        return json(200, await verifyCitations(payload));
+        let data;
+        if (path === "/v1/domain-intel") data = await domainIntel(payload);
+        else if (path === "/v1/agent-readiness") data = await agentReadiness(payload);
+        else data = await verifyCitations(payload);
+        return await idempotencyStore(idemKey, json(200, data));
       } catch (e) {
         return json(400, { error: e.message });
       }
