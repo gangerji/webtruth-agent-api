@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.gangerji/webtruth-agent-api",
   "title": "WebTruth Agent API",
-  "description": "Domain intel, agent readiness, citation verification with hidden prompt-injection scan, and academic DOI/arXiv verification with retraction check, paid per call via x402.",
+  "description": "Domain intel, citation & academic DOI verification with prompt-injection scan, via x402.",
   "version": "1.1.0",
   "repository": {
     "url": "https://github.com/gangerji/webtruth-agent-api",
